@@ -161,3 +161,11 @@ export interface Notification {
   link?: string;
 }
 
+export interface SuggestedReportMatch {
+  report: Report;
+  matchScore: number;
+  distanceKm: number | null;
+  reasons: string[];
+}
+
+

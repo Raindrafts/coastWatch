@@ -41,3 +41,6 @@ Thumbs.db
 # Firebase
 .firebase/
 *-debug.log
+
+# Local uploaded evidence files (demo mode)
+apps/api/uploads/

@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
+import React, { useEffect, useMemo, useState } from 'react';
+import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import { Report, HazardType } from '@coastwatch/contracts';
 
@@ -23,15 +23,19 @@ export const HazardMap: React.FC<HazardMapProps> = ({ reports, selectedHazard = 
     setMounted(true);
   }, []);
 
-  const validReports = reports.filter(
-    (r) =>
-      r.location &&
-      typeof r.location.latitude === 'number' &&
-      typeof r.location.longitude === 'number' &&
-      (selectedHazard === 'all' || r.hazardType === selectedHazard)
-  );
+  const validReports = reports.flatMap((report) => {
+    if (!report.location || (selectedHazard !== 'all' && report.hazardType !== selectedHazard)) return [];
+    const latitude = Number(report.location.latitude);
+    const longitude = Number(report.location.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return [];
+    return [{ report, latitude, longitude }];
+  });
 
-  const missingCount = reports.filter((r) => !r.location || typeof r.location.latitude !== 'number').length;
+  const missingCount = reports.length - validReports.length;
+  const reportPositions = useMemo(
+    () => validReports.map(({ latitude, longitude }) => [latitude, longitude] as [number, number]),
+    [reports, selectedHazard]
+  );
 
   if (!mounted) {
     return <div className="h-96 w-full bg-slate-100 animate-pulse rounded-xl" />;
@@ -48,10 +52,11 @@ export const HazardMap: React.FC<HazardMapProps> = ({ reports, selectedHazard = 
             attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
           />
-          {validReports.map((report) => (
+          <FitReports reports={reportPositions} />
+          {validReports.map(({ report, latitude, longitude }) => (
             <Marker
               key={report.id}
-              position={[report.location!.latitude, report.location!.longitude]}
+              position={[latitude, longitude]}
             >
               <Popup>
                 <div className="text-sm">
@@ -71,7 +76,7 @@ export const HazardMap: React.FC<HazardMapProps> = ({ reports, selectedHazard = 
         </MapContainer>
       </div>
       <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-        <span>Displaying {validReports.length} reports with GPS verification.</span>
+        <span>Displaying {validReports.length} reports with GPS coordinates.</span>
         {missingCount > 0 && (
           <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
             {missingCount} report(s) without valid GPS coordinates excluded from map.
@@ -81,3 +86,12 @@ export const HazardMap: React.FC<HazardMapProps> = ({ reports, selectedHazard = 
     </div>
   );
 };
+
+function FitReports({ reports }: { reports: [number, number][] }) {
+  const map = useMap();
+  useEffect(() => {
+    if (reports.length === 1) map.setView(reports[0], 10);
+    else if (reports.length > 1) map.fitBounds(reports, { padding: [32, 32], maxZoom: 10 });
+  }, [map, reports]);
+  return null;
+}

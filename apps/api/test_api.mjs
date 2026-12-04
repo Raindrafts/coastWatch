@@ -2,6 +2,8 @@ process.env.NODE_ENV = 'test';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
 
 let server;
 let baseUrl;
@@ -169,4 +171,86 @@ test('GET /api/notifications returns notification list and PATCH marks read', as
   assert.equal(readRes.status, 200);
   const readJson = await readRes.json();
   assert.equal(readJson.data.notification.read, true);
+});
+
+test('POST /api/uploads stores valid image and rejects invalid MIME types', async () => {
+  // Reject non-image upload
+  const badForm = new FormData();
+  badForm.append('file', new Blob(['hello world'], { type: 'text/plain' }), 'note.txt');
+  const badRes = await fetch(`${baseUrl}/uploads`, { method: 'POST', body: badForm });
+  assert.equal(badRes.status, 400);
+
+  // Accept valid PNG upload (1x1 transparent PNG bytes)
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const goodForm = new FormData();
+  goodForm.append('file', new Blob([pngBytes], { type: 'image/png' }), 'evidence.png');
+  const goodRes = await fetch(`${baseUrl}/uploads`, { method: 'POST', body: goodForm });
+  assert.equal(goodRes.status, 201);
+  const goodJson = await goodRes.json();
+  assert.ok(goodJson.data.url.startsWith('/api/uploads/'));
+
+  // Verify report creation accepts uploaded evidence path
+  const reportRes = await fetch(`${baseUrl}/reports`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Coastal erosion with photographic evidence',
+      description: 'Severe embankment undermining documented with attached photograph from shore.',
+      hazardType: 'coastal_erosion',
+      reportedSeverity: 'high',
+      evidence: [goodJson.data.url]
+    })
+  });
+  assert.equal(reportRes.status, 201);
+  const reportJson = await reportRes.json();
+  assert.deepEqual(reportJson.data.report.evidence, [goodJson.data.url]);
+
+  // Clean up test-uploaded file
+  const uploadedPath = path.resolve(process.cwd(), 'uploads', goodJson.data.filename);
+  if (fs.existsSync(uploadedPath)) {
+    fs.unlinkSync(uploadedPath);
+  }
+});
+
+test('Incident suggestions, link, unlink, and audit trail endpoints work end-to-end', async () => {
+  const sugRes = await fetch(`${baseUrl}/incidents/INC-000001/suggestions`);
+  assert.equal(sugRes.status, 200);
+  const sugJson = await sugRes.json();
+  assert.ok(Array.isArray(sugJson.data));
+
+  // Link RPT-000003 to INC-000001
+  const linkRes = await fetch(`${baseUrl}/incidents/INC-000001/link-report`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CoastWatch-Role': 'reviewer'
+    },
+    body: JSON.stringify({ reportId: 'RPT-000003', reason: 'Test link association' })
+  });
+  assert.equal(linkRes.status, 200);
+  const linkJson = await linkRes.json();
+  assert.ok(linkJson.data.incident.reportIds.includes('rep-003'));
+
+  // Unlink RPT-000003 from INC-000001
+  const unlinkRes = await fetch(`${baseUrl}/incidents/INC-000001/unlink-report`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CoastWatch-Role': 'reviewer'
+    },
+    body: JSON.stringify({ reportId: 'RPT-000003', reason: 'Test unlink association' })
+  });
+  assert.equal(unlinkRes.status, 200);
+  const unlinkJson = await unlinkRes.json();
+  assert.ok(!unlinkJson.data.incident.reportIds.includes('rep-003'));
+
+  // Verify incident audit trail includes both LINK_REPORT and UNLINK_REPORT
+  const auditRes = await fetch(`${baseUrl}/incidents/INC-000001/audit`);
+  assert.equal(auditRes.status, 200);
+  const auditJson = await auditRes.json();
+  assert.ok(auditJson.data.some((a) => a.action === 'LINK_REPORT'));
+  assert.ok(auditJson.data.some((a) => a.action === 'UNLINK_REPORT'));
 });

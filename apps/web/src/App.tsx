@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
   Waves, ShieldAlert, BarChart3, MapPin, PlusCircle, CheckCircle2,
-  Bell, AlertTriangle, Layers, ShieldCheck, Filter, Search, UserCheck
+  Bell, AlertTriangle, Layers, ShieldCheck, Filter, Search, UserCheck,
+  Camera, Upload, X
 } from 'lucide-react';
 import { HazardMap } from './features/map/HazardMap.js';
 import { SocialAnalytics } from './features/social/SocialAnalytics.js';
 import { IncidentList } from './features/incidents/IncidentList.js';
 import { ReviewQueue } from './features/review/ReviewQueue.js';
+import { ReportDetailModal } from './features/reports/ReportDetailModal.js';
 import { Report, HazardType, Notification } from '@coastwatch/contracts';
 
 type ActiveTab = 'map' | 'report' | 'incidents' | 'social' | 'review';
@@ -29,6 +31,9 @@ export const App: React.FC = () => {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [showNotifs, setShowNotifs] = useState(false);
 
+  // Report Detail Modal State
+  const [selectedReportPublicId, setSelectedReportPublicId] = useState<string | null>(null);
+
   // Citizen Report Form State
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -37,12 +42,15 @@ export const App: React.FC = () => {
   const [newLat, setNewLat] = useState('13.0475');
   const [newLng, setNewLng] = useState('80.2824');
   const [newPlace, setNewPlace] = useState('Marina Beach');
+  const [uploadedEvidence, setUploadedEvidence] = useState<string[]>([]);
+  const [uploadingEvidence, setUploadingEvidence] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [acknowledged, setAcknowledged] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [submitFeedback, setSubmitFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const fetchReportsAndSummary = () => {
-    fetch('/api/reports')
+    fetch('/api/reports?limit=100')
       .then((res) => res.json())
       .then((json) => {
         if (json.data) setReports(json.data);
@@ -66,6 +74,12 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     fetchReportsAndSummary();
+    // Keep the map, KPIs and notification bell live so reports submitted from
+    // other devices appear without a manual refresh.
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') fetchReportsAndSummary();
+    }, 15000);
+    return () => window.clearInterval(interval);
   }, []);
 
   const handleMarkNotifRead = (id: string) => {
@@ -97,6 +111,40 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleEvidenceFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const remainingSlots = 5 - uploadedEvidence.length;
+    if (remainingSlots <= 0) {
+      setUploadError('Maximum of 5 evidence photos per report.');
+      return;
+    }
+
+    setUploadingEvidence(true);
+    setUploadError(null);
+    const newlyUploaded: string[] = [];
+
+    try {
+      for (const file of files.slice(0, remainingSlots)) {
+        const formData = new FormData();
+        formData.append('file', file);
+        const res = await fetch('/api/uploads', { method: 'POST', body: formData });
+        const json = await res.json();
+        if (!res.ok) {
+          throw new Error(json.error?.message || `Failed to upload ${file.name}`);
+        }
+        newlyUploaded.push(json.data.url);
+      }
+      setUploadedEvidence((prev) => [...prev, ...newlyUploaded]);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Failed to upload image');
+    } finally {
+      setUploadingEvidence(false);
+    }
+  };
+
   const handleSubmitReport = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim() || !newDesc.trim()) return;
@@ -117,6 +165,7 @@ export const App: React.FC = () => {
       latitude: newLat ? parseFloat(newLat) : undefined,
       longitude: newLng ? parseFloat(newLng) : undefined,
       placeName: newPlace || 'Reported Coastal Location',
+      evidence: uploadedEvidence,
       acknowledged
     };
 
@@ -135,6 +184,8 @@ export const App: React.FC = () => {
           });
           setNewTitle('');
           setNewDesc('');
+          setUploadedEvidence([]);
+          setUploadError(null);
           fetchReportsAndSummary();
         } else {
           setSubmitFeedback({
@@ -404,37 +455,49 @@ export const App: React.FC = () => {
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredReports.map((report) => (
-                  <div
+                  <button
                     key={report.id}
-                    className="p-4 rounded-xl border border-slate-200 bg-slate-50/60 hover:bg-white hover:border-sky-300 hover:shadow-sm transition flex flex-col justify-between space-y-3"
+                    type="button"
+                    onClick={() => setSelectedReportPublicId(report.publicId)}
+                    className="text-left p-4 rounded-xl border border-slate-200 bg-slate-50/60 hover:bg-white hover:border-sky-300 hover:shadow-sm transition flex flex-col justify-between space-y-3 cursor-pointer"
                   >
-                    <div>
+                    <div className="w-full">
                       <div className="flex items-center justify-between text-xs mb-1.5">
                         <span className="font-mono text-sky-800 bg-sky-100 px-2 py-0.5 rounded font-bold">
                           {report.publicId}
                         </span>
-                        <span
-                          className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
-                            report.reportedSeverity === 'critical'
-                              ? 'bg-rose-100 text-rose-800'
-                              : report.reportedSeverity === 'high'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-slate-200 text-slate-700'
-                          }`}
-                        >
-                          {report.reportedSeverity}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {report.evidence && report.evidence.length > 0 && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded-full">
+                              <Camera className="w-3 h-3" />
+                              {report.evidence.length}
+                            </span>
+                          )}
+                          <span
+                            className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                              report.reportedSeverity === 'critical'
+                                ? 'bg-rose-100 text-rose-800'
+                                : report.reportedSeverity === 'high'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {report.reportedSeverity}
+                          </span>
+                        </div>
                       </div>
                       <h4 className="font-bold text-xs text-slate-900 line-clamp-1">{report.title}</h4>
                       <p className="text-slate-600 text-xs mt-1 line-clamp-2">{report.description}</p>
                     </div>
 
-                    <div className="border-t border-slate-200/70 pt-2 space-y-1.5 text-[11px] text-slate-500">
+                    <div className="w-full border-t border-slate-200/70 pt-2 space-y-1.5 text-[11px] text-slate-500">
                       <div className="flex items-center justify-between">
                         <span className="capitalize font-semibold text-sky-700">
                           {report.hazardType.replace('_', ' ')}
                         </span>
-                        <span className="font-mono">{report.location?.placeName || 'Coordinates Pending'}</span>
+                        <span className="font-mono truncate max-w-[140px]">
+                          {report.location?.placeName || 'Coordinates Pending'}
+                        </span>
                       </div>
                       {report.aiAnalysis && (
                         <div className="bg-indigo-50 text-indigo-900 p-1.5 rounded text-[10px] flex items-center justify-between">
@@ -442,8 +505,12 @@ export const App: React.FC = () => {
                           <span className="font-bold">Conf: {Math.round(report.aiAnalysis.confidence * 100)}%</span>
                         </div>
                       )}
+                      <div className="flex items-center justify-between text-[10px] text-slate-400 pt-0.5">
+                        <span className="uppercase font-semibold">{report.status.replace('_', ' ')}</span>
+                        <span className="text-sky-600 font-semibold">Inspect Dossier →</span>
+                      </div>
                     </div>
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -476,7 +543,16 @@ export const App: React.FC = () => {
                 ) : (
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                 )}
-                <span>{submitFeedback.message}</span>
+                <span className="flex-1">{submitFeedback.message}</span>
+                {submitFeedback.type === 'success' && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('map')}
+                    className="shrink-0 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 transition"
+                  >
+                    View on map
+                  </button>
+                )}
               </div>
             )}
 
@@ -584,6 +660,56 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
+              {/* Evidence Photo Upload */}
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5 text-sky-600" />
+                    Photographic Evidence (Optional, up to 5)
+                  </span>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white hover:bg-sky-50 text-sky-700 border border-slate-300 hover:border-sky-300 text-[11px] font-semibold cursor-pointer transition">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{uploadingEvidence ? 'Uploading...' : 'Choose Photos'}</span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      onChange={handleEvidenceFileSelect}
+                      disabled={uploadingEvidence || uploadedEvidence.length >= 5}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {uploadError && (
+                  <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+                    {uploadError}
+                  </p>
+                )}
+
+                {uploadedEvidence.length > 0 ? (
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                    {uploadedEvidence.map((url, idx) => (
+                      <div key={url} className="relative aspect-square rounded-lg overflow-hidden border border-slate-300 bg-white">
+                        <img src={url} alt={`Evidence upload ${idx + 1}`} className="w-full h-full object-cover" />
+                        <button
+                          type="button"
+                          onClick={() => setUploadedEvidence((prev) => prev.filter((u) => u !== url))}
+                          className="absolute top-1 right-1 p-0.5 rounded-full bg-slate-900/75 text-white hover:bg-rose-600 transition"
+                          aria-label="Remove uploaded photo"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500">
+                    JPEG, PNG, or WebP up to 5MB each. Visual evidence assists reviewer verification.
+                  </p>
+                )}
+              </div>
+
               {/* Terms Acknowledgement */}
               <div className="flex items-start gap-2 pt-1">
                 <input
@@ -621,6 +747,15 @@ export const App: React.FC = () => {
           <ReviewQueue currentRole={currentRole} onReportUpdated={fetchReportsAndSummary} />
         )}
       </main>
+
+      {/* Report Detail Modal */}
+      <ReportDetailModal
+        reportPublicId={selectedReportPublicId}
+        currentRole={currentRole}
+        onClose={() => setSelectedReportPublicId(null)}
+        onReportUpdated={fetchReportsAndSummary}
+        onSelectRelatedReport={(publicId) => setSelectedReportPublicId(publicId)}
+      />
 
       {/* Footer */}
       <footer className="bg-slate-900 border-t border-slate-800 text-slate-400 text-xs py-6 px-6 mt-auto">

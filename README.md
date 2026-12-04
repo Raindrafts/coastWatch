@@ -44,6 +44,9 @@
 
 ## Quickstart & Verification
 
+> Data is stored in **Supabase** and the site deploys to **Netlify** (the API runs as a Netlify Function).
+> See [docs/demo-and-deploy.md](docs/demo-and-deploy.md) for setup, the demo script, and deployment steps.
+
 ### 1. Build All Workspaces
 ```bash
 npm run build --workspaces

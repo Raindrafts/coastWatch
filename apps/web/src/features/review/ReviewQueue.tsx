@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Report, ReportStatus, AuditEvent } from '@coastwatch/contracts';
-import { ShieldCheck, CheckCircle, AlertCircle, History, Sparkles } from 'lucide-react';
+import { ShieldCheck, CheckCircle, AlertCircle, History, Sparkles, Camera } from 'lucide-react';
+import { AuditTimeline } from '../../components/AuditTimeline.js';
+import { EvidenceGallery } from '../../components/EvidenceGallery.js';
 
 
 interface ReviewQueueProps {
@@ -165,6 +167,15 @@ export const ReviewQueue: React.FC<ReviewQueueProps> = ({ currentRole, onReportU
               </p>
             </div>
 
+            {/* Photographic Evidence */}
+            <div className="space-y-2">
+              <h4 className="text-xs font-bold uppercase text-slate-500 tracking-wider flex items-center gap-1.5">
+                <Camera className="w-3.5 h-3.5" />
+                Attached Photographic Evidence ({selectedReport.evidence?.length || 0})
+              </h4>
+              <EvidenceGallery evidence={selectedReport.evidence || []} />
+            </div>
+
             {/* AI Explainability & Analysis Card */}
             {selectedReport.aiAnalysis && (
               <div className="bg-gradient-to-br from-indigo-50/50 to-sky-50/50 border border-indigo-100 p-4 rounded-xl space-y-2">
@@ -317,23 +328,7 @@ export const ReviewQueue: React.FC<ReviewQueueProps> = ({ currentRole, onReportU
                 <History className="w-3.5 h-3.5" />
                 Immutable Audit Trail ({auditHistory.length})
               </h4>
-              <div className="space-y-1.5">
-                {auditHistory.map((aud) => (
-                  <div key={aud.id} className="p-2.5 bg-slate-50 rounded border border-slate-200 text-xs flex justify-between items-center">
-                    <div>
-                      <span className="font-semibold text-slate-800">{aud.action}</span>
-                      {aud.reason && <p className="text-slate-600 text-[11px]">{aud.reason}</p>}
-                    </div>
-                    <div className="text-right text-[10px] text-slate-400">
-                      <div>{aud.actorRole} ({aud.actorId})</div>
-                      <div>{new Date(aud.timestamp).toLocaleTimeString()}</div>
-                    </div>
-                  </div>
-                ))}
-                {auditHistory.length === 0 && (
-                  <p className="text-xs text-slate-400 italic">No audit records logged yet.</p>
-                )}
-              </div>
+              <AuditTimeline events={auditHistory} />
             </div>
           </div>
         ) : (

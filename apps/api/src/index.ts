@@ -1,5 +1,11 @@
-import express, { Request, Response } from 'express';
+import 'dotenv/config';
+import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
+import multer from 'multer';
+import path from 'path';
+import fs from 'fs';
+import os from 'os';
+import { randomUUID } from 'crypto';
 import {
   ApiResponse,
   Report,
@@ -10,7 +16,8 @@ import {
   HazardType,
   ReportStatus,
   ReviewStatus,
-  AIHazardType
+  AIHazardType,
+  SuggestedReportMatch
 } from '@coastwatch/contracts';
 import {
   SEED_REPORTS,
@@ -19,6 +26,15 @@ import {
   SEED_NOTIFICATIONS,
   SEED_AUDIT_EVENTS
 } from './seed/mockData.js';
+import { classifyHazard, CLASSIFIER_VERSION } from './classifier.js';
+import {
+  createPersistence,
+  documentCollection,
+  persistenceEnabled,
+  supabase,
+  EVIDENCE_BUCKET,
+  evidencePublicPrefix
+} from './persistence.js';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -28,6 +44,67 @@ const AI_SERVICE_TOKEN = process.env.AI_SERVICE_TOKEN || '';
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.text({ type: 'text/csv' }));
+
+// Local evidence upload directory (used when Supabase Storage is not configured).
+// Serverless file systems are read-only, so fall back to the OS temp dir there.
+let uploadsDir = path.resolve(__dirname, '../uploads');
+try {
+  fs.mkdirSync(uploadsDir, { recursive: true });
+} catch {
+  uploadsDir = path.join(os.tmpdir(), 'coastwatch-uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+}
+app.use('/api/uploads', express.static(uploadsDir));
+app.use('/uploads', express.static(uploadsDir));
+
+const ALLOWED_IMAGE_MIME: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp'
+};
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_IMAGE_MIME[file.mimetype]) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only JPEG, PNG, and WebP images up to 5MB are allowed.'));
+    }
+  }
+});
+
+function sanitizeEvidenceUrls(input: unknown): string[] | null {
+  if (input === undefined) return [];
+  if (!Array.isArray(input)) return null;
+  if (input.length > 5) return null;
+  const cleaned: string[] = [];
+  for (const item of input) {
+    if (typeof item !== 'string') return null;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const isLocalUpload = trimmed.startsWith('/api/uploads/') || trimmed.startsWith('/uploads/');
+    const isStorageUpload = !!evidencePublicPrefix && trimmed.startsWith(evidencePublicPrefix);
+    if (trimmed.includes('..') || (!isLocalUpload && !isStorageUpload)) {
+      return null;
+    }
+    cleaned.push(trimmed);
+  }
+  return cleaned;
+}
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
 
 // In-memory data store initialized with rich deterministic seed data
 let reports: Report[] = [...SEED_REPORTS];
@@ -51,6 +128,93 @@ interface PreviewData {
 }
 const csvPreviewTokens = new Map<string, PreviewData>();
 
+// ==========================================
+// SUPABASE PERSISTENCE
+// ==========================================
+const toIso = (value: unknown) => (value ? new Date(value as string).toISOString() : undefined);
+
+function reportToRow(r: Report) {
+  const {
+    id, publicId, title, description, hazardType, reportedSeverity, status, location,
+    eventTime, createdAt, updatedAt, source, evidence, aiAnalysis, review, incidentId,
+    ...extra
+  } = r;
+  return {
+    id,
+    public_id: publicId,
+    title,
+    description,
+    hazard_type: hazardType,
+    reported_severity: reportedSeverity,
+    status,
+    latitude: location?.latitude ?? null,
+    longitude: location?.longitude ?? null,
+    place_name: location?.placeName ?? null,
+    event_time: eventTime,
+    created_at: createdAt,
+    updated_at: updatedAt,
+    source,
+    evidence: evidence || [],
+    ai_analysis: aiAnalysis ?? null,
+    review: review ?? null,
+    incident_id: incidentId ?? null,
+    extra
+  };
+}
+
+function rowToReport(row: Record<string, any>): Report {
+  const report: Report = {
+    ...(row.extra || {}),
+    id: row.id,
+    publicId: row.public_id,
+    title: row.title,
+    description: row.description,
+    hazardType: row.hazard_type,
+    reportedSeverity: row.reported_severity,
+    status: row.status,
+    location:
+      row.latitude !== null && row.longitude !== null
+        ? { latitude: row.latitude, longitude: row.longitude, placeName: row.place_name ?? undefined }
+        : null,
+    eventTime: toIso(row.event_time)!,
+    createdAt: toIso(row.created_at)!,
+    updatedAt: toIso(row.updated_at)!,
+    source: row.source,
+    evidence: row.evidence || []
+  };
+  if (row.ai_analysis) report.aiAnalysis = row.ai_analysis;
+  if (row.review) report.review = row.review;
+  if (row.incident_id) report.incidentId = row.incident_id;
+  return report;
+}
+
+const persistence = createPersistence([
+  {
+    table: 'reports',
+    get: () => reports,
+    set: rows => (reports = rows),
+    toRow: reportToRow,
+    fromRow: rowToReport,
+    orderBy: { column: 'created_at', ascending: false },
+    seed: SEED_REPORTS
+  },
+  documentCollection('incidents', () => incidents, rows => (incidents = rows), i => i.id, true, SEED_INCIDENTS),
+  documentCollection('social_posts', () => socialPosts, rows => (socialPosts = rows), s => s.createdAt, false, SEED_SOCIAL_POSTS),
+  documentCollection('notifications', () => notifications, rows => (notifications = rows), n => n.createdAt, false, SEED_NOTIFICATIONS),
+  documentCollection('audit_events', () => auditEvents, rows => (auditEvents = rows), a => a.timestamp, false, SEED_AUDIT_EVENTS),
+  documentCollection<PreviewData & { id: string }>(
+    'csv_previews',
+    () => [...csvPreviewTokens].map(([id, preview]) => ({ ...preview, id })),
+    rows => {
+      csvPreviewTokens.clear();
+      for (const { id, ...preview } of rows) csvPreviewTokens.set(id, preview);
+    },
+    p => new Date(p.expiresAt).toISOString(),
+    false
+  )
+]);
+app.use(persistence.middleware());
+
 // Helper: Role extraction from header for demo mode
 function getActorFromReq(req: Request) {
   const role = (req.headers['x-coastwatch-role'] as string) || 'analyst';
@@ -62,9 +226,10 @@ function getActorFromReq(req: Request) {
 // 1. HEALTH ENDPOINT
 // ==========================================
 app.get('/api/health', async (req: Request, res: Response) => {
-  let aiStatus = "degraded";
-  let aiModelLoaded = false;
-  let aiModelVersion: string | undefined = undefined;
+  // The in-process classifier is always available; the Python service is optional.
+  let aiStatus = "ok";
+  let aiMode = "in-process";
+  let aiModelVersion: string = CLASSIFIER_VERSION;
 
   try {
     const controller = new AbortController();
@@ -72,27 +237,79 @@ app.get('/api/health', async (req: Request, res: Response) => {
     const aiRes = await fetch(`${AI_SERVICE_URL}/health`, { signal: controller.signal });
     clearTimeout(timeout);
     if (aiRes.ok) {
-      const aiJson = (await aiRes.json()) as { status: string; model_loaded: boolean; model_version?: string };
+      const aiJson = (await aiRes.json()) as { status?: string; modelVersion?: string; model_version?: string };
       aiStatus = aiJson.status || "ok";
-      aiModelLoaded = !!aiJson.model_loaded;
-      aiModelVersion = aiJson.model_version;
+      aiMode = "remote-service";
+      aiModelVersion = aiJson.modelVersion || aiJson.model_version || aiModelVersion;
     }
   } catch {
-    aiStatus = "degraded";
+    // Python service unreachable: the in-process classifier is used instead.
   }
 
   res.json({
     data: {
       status: "ok",
-      database: "connected",
+      database: persistenceEnabled ? "supabase" : "in-memory",
       ai: {
         status: aiStatus,
-        modelLoaded: aiModelLoaded,
-        modelVersion: aiModelVersion || "0.1.0-keyword-heuristics"
+        mode: aiMode,
+        modelLoaded: true,
+        modelVersion: aiModelVersion
       },
-      storage: "local",
+      storage: persistenceEnabled ? "supabase-storage" : "local",
       mode: "demo"
     }
+  });
+});
+
+// ==========================================
+// 1b. EVIDENCE UPLOAD ENDPOINT
+// ==========================================
+app.post('/api/uploads', (req: Request, res: Response, next: NextFunction) => {
+  upload.single('file')(req, res, (err: unknown) => {
+    if (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid file upload.';
+      return res.status(400).json({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: msg
+        }
+      });
+    }
+    if (!req.file) {
+      return res.status(400).json({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'No image file provided under field name "file".'
+        }
+      });
+    }
+
+    const file = req.file;
+    const ext = ALLOWED_IMAGE_MIME[file.mimetype] || '.jpg';
+    const filename = `ev_${Date.now()}_${randomUUID().slice(0, 8)}${ext}`;
+    const respond = (url: string) =>
+      res.status(201).json({
+        data: { url, filename, mimeType: file.mimetype, size: file.size }
+      });
+
+    if (supabase) {
+      supabase.storage
+        .from(EVIDENCE_BUCKET)
+        .upload(filename, file.buffer, { contentType: file.mimetype, upsert: false })
+        .then(({ error }) => {
+          if (error) return next(new Error(`Failed to store evidence in Supabase Storage: ${error.message}`));
+          respond(supabase!.storage.from(EVIDENCE_BUCKET).getPublicUrl(filename).data.publicUrl);
+        }, next);
+      return;
+    }
+
+    try {
+      fs.writeFileSync(path.join(uploadsDir, filename), file.buffer);
+    } catch {
+      return next(new Error('Failed to store uploaded evidence file.'));
+    }
+    return respond(`/api/uploads/${filename}`);
   });
 });
 
@@ -191,13 +408,23 @@ app.get('/api/reports/:publicId', (req: Request, res: Response) => {
 });
 
 app.post('/api/reports', async (req: Request, res: Response) => {
-  const { title, description, hazardType, reportedSeverity, latitude, longitude, placeName, acknowledged } = req.body;
+  const { title, description, hazardType, reportedSeverity, latitude, longitude, placeName, acknowledged, evidence } = req.body;
 
   if (acknowledged !== undefined && !acknowledged) {
     return res.status(400).json({
       error: {
         code: "VALIDATION_ERROR",
         message: "You must accept the submission notice and acknowledge reporting rules."
+      }
+    });
+  }
+
+  const sanitizedEvidence = sanitizeEvidenceUrls(evidence);
+  if (sanitizedEvidence === null) {
+    return res.status(400).json({
+      error: {
+        code: "VALIDATION_ERROR",
+        message: "Evidence must be an array of at most 5 valid uploaded image paths."
       }
     });
   }
@@ -232,7 +459,8 @@ app.post('/api/reports', async (req: Request, res: Response) => {
     });
   }
 
-  const nextIndex = reports.length + 1;
+  const nextIndex =
+    reports.reduce((max, r) => Math.max(max, parseInt(r.publicId.replace(/\D/g, ''), 10) || 0), 0) + 1;
   const newPublicId = `RPT-${String(nextIndex).padStart(6, '0')}`;
   const now = new Date().toISOString();
 
@@ -257,10 +485,11 @@ app.post('/api/reports', async (req: Request, res: Response) => {
     createdAt: now,
     updatedAt: now,
     source: "citizen",
-    evidence: []
+    evidence: sanitizedEvidence
   };
 
-  // Attempt real AI Classification request with fallback
+  // Attempt the Python AI service first; fall back to the in-process classifier
+  const analysisText = `${newReport.title}. ${newReport.description}`;
   let aiProcessed = false;
   try {
     const controller = new AbortController();
@@ -275,7 +504,7 @@ app.post('/api/reports', async (req: Request, res: Response) => {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        text: `${newReport.title}. ${newReport.description}`,
+        text: analysisText,
         source: "citizen_report"
       }),
       signal: controller.signal
@@ -283,41 +512,63 @@ app.post('/api/reports', async (req: Request, res: Response) => {
     clearTimeout(timeout);
 
     if (aiRes.ok) {
+      // The FastAPI service responds in camelCase; snake_case is accepted for older builds.
       const aiResult = (await aiRes.json()) as {
-        relevant?: boolean;
+        hazardType?: AIHazardType;
         hazard_type?: AIHazardType;
         confidence?: number;
-        model_name?: string;
-        model_version?: string;
-        analysis_status?: string;
+        keywords?: string[];
+        explanation?: string;
+        needsReview?: boolean;
         needs_human_review?: boolean;
+        modelVersion?: string;
+        model_version?: string;
       };
 
       newReport.aiAnalysis = {
-        hazardType: aiResult.hazard_type || hazardType,
+        hazardType: aiResult.hazardType || aiResult.hazard_type || hazardType,
         confidence: aiResult.confidence ?? 0.85,
-        keywords: [hazardType.replace('_', ' ')],
-        explanation: `Classified via ${aiResult.model_name || 'AI service'} (version ${aiResult.model_version || '1.0'}).`,
-        needsReview: aiResult.needs_human_review ?? true,
+        keywords: aiResult.keywords || [],
+        explanation: aiResult.explanation || 'Classified via AI service.',
+        needsReview: aiResult.needsReview ?? aiResult.needs_human_review ?? true,
         analyzedAt: now,
-        modelVersion: aiResult.model_version || "baseline-v1"
+        modelVersion: aiResult.modelVersion || aiResult.model_version || CLASSIFIER_VERSION
       };
       aiProcessed = true;
     }
-  } catch (err) {
-    // Graceful fallback: Never block report creation if AI is offline
+  } catch {
+    // Python service offline or timed out: handled below
+  }
+
+  if (!aiProcessed) {
+    // Never block report creation: classify in-process instead
+    const local = classifyHazard(analysisText);
     newReport.aiAnalysis = {
-      hazardType,
-      confidence: 0.7,
-      keywords: ["pending-ai-analysis"],
-      explanation: "AI service currently offline or timed out; heuristic default assigned.",
-      needsReview: true,
+      ...local,
       analyzedAt: now,
-      modelVersion: "offline-fallback"
+      modelVersion: `${local.modelVersion} (in-process)`
     };
+    aiProcessed = true;
   }
 
   reports.unshift(newReport);
+
+  const { id: actorId, role: actorRole } = getActorFromReq(req);
+  auditEvents.unshift({
+    id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: now,
+    actorId: actorId === 'usr-demo-01' ? 'usr-citizen' : actorId,
+    actorRole: req.headers['x-coastwatch-role'] ? actorRole : 'reporter',
+    action: "REPORT_CREATED",
+    targetType: "report",
+    targetId: newReport.id,
+    reason: "Citizen hazard observation submitted.",
+    metadata: {
+      publicId: newReport.publicId,
+      hazardType: newReport.hazardType,
+      evidenceCount: sanitizedEvidence.length
+    }
+  });
 
   // If high or critical severity, trigger notification
   if (newReport.reportedSeverity === 'high' || newReport.reportedSeverity === 'critical') {
@@ -339,6 +590,44 @@ app.post('/api/reports', async (req: Request, res: Response) => {
       analysisQueued: !aiProcessed
     }
   });
+});
+
+app.post('/api/reports/:publicId/evidence', (req: Request, res: Response) => {
+  const report = reports.find(r => r.publicId === req.params.publicId || r.id === req.params.publicId);
+  if (!report) {
+    return res.status(404).json({ error: { code: "NOT_FOUND", message: "Report not found" } });
+  }
+
+  const urls = sanitizeEvidenceUrls(req.body?.evidence);
+  if (urls === null || urls.length === 0) {
+    return res.status(400).json({
+      error: {
+        code: "VALIDATION_ERROR",
+        message: "Provide 1 to 5 valid uploaded image paths in 'evidence'."
+      }
+    });
+  }
+
+  const merged = Array.from(new Set([...(report.evidence || []), ...urls])).slice(0, 5);
+  report.evidence = merged;
+  const now = new Date().toISOString();
+  report.updatedAt = now;
+
+  const { id: actorId, role: actorRole } = getActorFromReq(req);
+  const auditId = `aud-${Date.now()}`;
+  auditEvents.unshift({
+    id: auditId,
+    timestamp: now,
+    actorId,
+    actorRole,
+    action: "EVIDENCE_ADDED",
+    targetType: "report",
+    targetId: report.id,
+    reason: `Attached ${urls.length} evidence photo(s).`,
+    metadata: { publicId: report.publicId, addedUrls: urls }
+  });
+
+  res.json({ data: { report, auditEventId: auditId } });
 });
 
 // PATCH /api/reports/:publicId/status
@@ -599,6 +888,126 @@ app.get('/api/incidents/:publicId', (req: Request, res: Response) => {
   });
 });
 
+app.get('/api/incidents/:publicId/audit', (req: Request, res: Response) => {
+  const incident = incidents.find(i => i.publicId === req.params.publicId || i.id === req.params.publicId);
+  if (!incident) {
+    return res.status(404).json({ error: { code: "NOT_FOUND", message: "Incident not found" } });
+  }
+
+  const relatedAudits = auditEvents.filter(
+    a => a.targetId === incident.id || a.metadata?.publicId === incident.publicId
+  );
+  res.json({
+    data: relatedAudits,
+    meta: {
+      page: 1,
+      limit: 50,
+      total: relatedAudits.length,
+      hasMore: false
+    }
+  });
+});
+
+app.get('/api/incidents/:publicId/suggestions', (req: Request, res: Response) => {
+  const incident = incidents.find(i => i.publicId === req.params.publicId || i.id === req.params.publicId);
+  if (!incident) {
+    return res.status(404).json({ error: { code: "NOT_FOUND", message: "Incident not found" } });
+  }
+
+  const linkedReportSet = new Set(incident.reportIds);
+  const linkedReports = reports.filter(r => linkedReportSet.has(r.id));
+  const crossRefIds = new Set(linkedReports.flatMap(r => r.possibleRelatedReportIds || []));
+  const incidentTimeMs = new Date(incident.lastObservedAt || incident.createdAt).getTime();
+  const incidentPlaceTokens = new Set(
+    (incident.location?.placeName || '')
+      .toLowerCase()
+      .split(/[\s,]+/)
+      .filter(t => t.length > 3)
+  );
+
+  const suggestions: SuggestedReportMatch[] = [];
+
+  for (const r of reports) {
+    if (linkedReportSet.has(r.id) || r.status === 'rejected') continue;
+
+    let score = 0;
+    const reasons: string[] = [];
+    let distanceKm: number | null = null;
+
+    if (r.hazardType === incident.hazardType) {
+      score += 40;
+      reasons.push(`Matching hazard (${r.hazardType.replace('_', ' ')})`);
+    } else if (r.aiAnalysis?.hazardType === incident.hazardType) {
+      score += 20;
+      reasons.push(`AI suggests ${incident.hazardType.replace('_', ' ')}`);
+    }
+
+    if (incident.location && r.location) {
+      distanceKm = Number(
+        haversineKm(
+          incident.location.latitude,
+          incident.location.longitude,
+          r.location.latitude,
+          r.location.longitude
+        ).toFixed(2)
+      );
+      if (distanceKm <= 5) {
+        score += 35;
+        reasons.push(`Within ${distanceKm} km`);
+      } else if (distanceKm <= 15) {
+        score += 25;
+        reasons.push(`Within ${distanceKm} km`);
+      } else if (distanceKm <= 35) {
+        score += 12;
+        reasons.push(`Nearby sector (${distanceKm} km)`);
+      }
+    }
+
+    const reportTimeMs = new Date(r.eventTime || r.createdAt).getTime();
+    const hoursDiff = Math.abs(incidentTimeMs - reportTimeMs) / (1000 * 60 * 60);
+    if (!Number.isNaN(hoursDiff)) {
+      if (hoursDiff <= 6) {
+        score += 15;
+        reasons.push('Observed within 6h');
+      } else if (hoursDiff <= 24) {
+        score += 8;
+        reasons.push('Observed within 24h');
+      }
+    }
+
+    if (crossRefIds.has(r.id) || r.possibleRelatedReportIds?.some(id => linkedReportSet.has(id))) {
+      score += 20;
+      reasons.push('Cross-referenced by cluster report');
+    }
+
+    const reportPlaceTokens = (r.location?.placeName || '')
+      .toLowerCase()
+      .split(/[\s,]+/)
+      .filter(t => t.length > 3);
+    if (reportPlaceTokens.some(t => incidentPlaceTokens.has(t))) {
+      score += 10;
+      reasons.push('Shared area name');
+    }
+
+    if (r.incidentId && r.incidentId !== incident.id) {
+      score -= 15;
+      reasons.push('Linked to another incident');
+    }
+
+    if (score >= 25) {
+      suggestions.push({
+        report: r,
+        matchScore: Math.min(99, score),
+        distanceKm,
+        reasons
+      });
+    }
+  }
+
+  suggestions.sort((a, b) => b.matchScore - a.matchScore);
+  res.json({ data: suggestions.slice(0, 8) });
+});
+
 app.post('/api/incidents/:publicId/link-report', (req: Request, res: Response) => {
   const { reportId, reason } = req.body;
   const { id: actorId, role: actorRole } = getActorFromReq(req);
@@ -611,6 +1020,15 @@ app.post('/api/incidents/:publicId/link-report', (req: Request, res: Response) =
 
   if (incident.reportIds.includes(report.id)) {
     return res.status(409).json({ error: { code: "DUPLICATE_LINK", message: "Report is already linked to this incident." } });
+  }
+
+  // Detach from prior incident if reassigned
+  if (report.incidentId && report.incidentId !== incident.id) {
+    const prevIncident = incidents.find(i => i.id === report.incidentId);
+    if (prevIncident) {
+      prevIncident.reportIds = prevIncident.reportIds.filter(id => id !== report.id);
+      prevIncident.updatedAt = new Date().toISOString();
+    }
   }
 
   incident.reportIds.push(report.id);
@@ -627,7 +1045,43 @@ app.post('/api/incidents/:publicId/link-report', (req: Request, res: Response) =
     targetType: "incident",
     targetId: incident.id,
     reason: reason || "Associated report to incident cluster.",
-    metadata: { linkedReportId: report.id, reportPublicId: report.publicId }
+    metadata: { publicId: incident.publicId, linkedReportId: report.id, reportPublicId: report.publicId }
+  });
+
+  res.json({ data: { incident, auditEventId: auditId } });
+});
+
+app.post('/api/incidents/:publicId/unlink-report', (req: Request, res: Response) => {
+  const { reportId, reason } = req.body;
+  const { id: actorId, role: actorRole } = getActorFromReq(req);
+
+  const incident = incidents.find(i => i.publicId === req.params.publicId || i.id === req.params.publicId);
+  if (!incident) return res.status(404).json({ error: { code: "NOT_FOUND", message: "Incident not found" } });
+
+  const report = reports.find(r => r.id === reportId || r.publicId === reportId);
+  if (!report) return res.status(404).json({ error: { code: "NOT_FOUND", message: "Report not found" } });
+
+  if (!incident.reportIds.includes(report.id)) {
+    return res.status(404).json({ error: { code: "NOT_LINKED", message: "Report is not linked to this incident." } });
+  }
+
+  incident.reportIds = incident.reportIds.filter(id => id !== report.id);
+  incident.updatedAt = new Date().toISOString();
+  if (report.incidentId === incident.id) {
+    report.incidentId = undefined;
+  }
+
+  const auditId = `aud-${Date.now()}`;
+  auditEvents.unshift({
+    id: auditId,
+    timestamp: new Date().toISOString(),
+    actorId,
+    actorRole,
+    action: "UNLINK_REPORT",
+    targetType: "incident",
+    targetId: incident.id,
+    reason: reason || "Unlinked report from incident cluster.",
+    metadata: { publicId: incident.publicId, unlinkedReportId: report.id, reportPublicId: report.publicId }
   });
 
   res.json({ data: { incident, auditEventId: auditId } });
@@ -918,6 +1372,8 @@ app.post('/api/social/import/preview', (req: Request, res: Response) => {
 
     const lat = rowObj['latitude'] ? parseFloat(rowObj['latitude']) : undefined;
     const lng = rowObj['longitude'] ? parseFloat(rowObj['longitude']) : undefined;
+    const classification = classifyHazard(rowObj['text']);
+    const isRelevant = classification.hazardType !== 'unknown';
 
     const normalizedPost: SocialPost = {
       id: `soc-imp-${Date.now()}-${i}`,
@@ -933,12 +1389,12 @@ app.post('/api/social/import/preview', (req: Request, res: Response) => {
         placeName: "Imported Location"
       } : null,
       sourceUrl: rowObj['source_url'] || undefined,
-      relevant: true,
-      predictedHazardType: 'coastal_flooding',
-      confidence: 0.85,
+      relevant: isRelevant,
+      predictedHazardType: isRelevant ? classification.hazardType : undefined,
+      confidence: classification.confidence,
       sentiment: 'neutral',
-      modelName: 'tfidf-logistic-regression',
-      modelVersion: 'baseline-v1',
+      modelName: 'keyword-heuristics',
+      modelVersion: CLASSIFIER_VERSION,
       analysisStatus: 'completed'
     };
 
@@ -1054,7 +1510,8 @@ app.patch('/api/notifications/:id/read', (req: Request, res: Response) => {
 
 export default app;
 
-if (process.env.NODE_ENV !== 'test') {
+// Netlify Functions (AWS Lambda) wrap the app via netlify/functions/api.ts instead of listening
+if (process.env.NODE_ENV !== 'test' && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
   app.listen(PORT, () => {
     console.log(`CoastWatch API running on port ${PORT}`);
   });
